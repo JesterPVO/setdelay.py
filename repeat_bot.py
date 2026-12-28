@@ -11,7 +11,7 @@ from pathlib import Path
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
-TOKEN = os.getenv("BOT_TOKEN") or "PASTE_YOUR_TOKEN_HERE"
+TOKEN = os.getenv("BOT_TOKEN") or "8982446764:AAF8UF7dX8GPlq4-Fcd85MRXnj486lSrZK0"
 SAVE_FILE = Path(__file__).with_name("jobs.json")
 
 HELP = (
