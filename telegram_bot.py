@@ -4,8 +4,10 @@ Telegram scheduled-message bot with inline buttons.
 Install:  pip install "python-telegram-bot[job-queue]>=21,<23"
 Run:      set the BOT_TOKEN environment variable, then: python telegram_bot.py
 """
+import logging
 import os
 import re
+import time
 from urllib.parse import urlsplit
 
 from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup, Update
@@ -15,7 +17,10 @@ from telegram.ext import (
     ContextTypes, MessageHandler, PicklePersistence, filters,
 )
 
-BOT_TOKEN = "8982446764:AAF_FT06BCYGbn2LkZyGq4RZNXIIHizR81I"  # apna token yahan daalo
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # keeps the token out of logs
+
+BOT_TOKEN = "8978753547:AAGD7Lp_IPmXiZ2AHEbVZp6R_pGhnu0R7jw"  # apna token yahan daalo
 
 MIN_SECONDS, MAX_SECONDS = 60, 7 * 86400
 PRIVATE = filters.ChatType.PRIVATE
@@ -31,7 +36,7 @@ BACK = [Button("⬅️ Main menu", callback_data="home")]
 def home_menu(bot_username):
     return keyboard(
         [Button("➕ Add me to a group", url=f"https://t.me/{bot_username}?startgroup=true")],
-        [Button("📝 New message", callback_data="new")],
+        [Button("⚙️ My groups", callback_data="new")],
         [Button("📋 My scheduled messages", callback_data="list")],
     )
 
@@ -93,11 +98,63 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat_id = int(arg[1:])
         if await is_admin(context, chat_id, update.effective_user.id):
             context.user_data["target"] = chat_id
-            await update.message.reply_text("⏱ Choose the delay:", reply_markup=delay_menu())
+            await update.message.reply_text("Group settings:", reply_markup=group_menu())
             return
         await update.message.reply_text("You must be an admin of that group.")
     await update.message.reply_text(
         "👋 What would you like to do?", reply_markup=home_menu(context.bot.username))
+
+
+def welcome_settings(context, chat_id):
+    return context.bot_data.setdefault("welcome", {}).setdefault(
+        chat_id, {"on": False, "text": "👋 Welcome {name} to {group}!", "button": None})
+
+
+def welcome_markup(settings):
+    if not settings["button"]:
+        return None
+    label, url = settings["button"]
+    return keyboard([Button(label, url=url)])
+
+
+def welcome_menu(settings):
+    return keyboard(
+        [Button("🟢 ON (tap to turn off)" if settings["on"] else "🔴 OFF (tap to turn on)",
+                callback_data="wo")],
+        [Button("✏️ Welcome message", callback_data="wt")],
+        [Button("🔘 Set button", callback_data="wb"),
+         Button("🗑 Remove button", callback_data="wr")],
+        [Button("👀 Preview", callback_data="wp")],
+        BACK,
+    )
+
+
+def group_menu():
+    return keyboard(
+        [Button("⏱ Schedule message", callback_data="sch")],
+        [Button("👋 Welcome", callback_data="w")],
+        BACK,
+    )
+
+
+def fill(text, name, group):
+    return text.replace("{name}", name).replace("{group}", group)[:4096]
+
+
+async def on_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    settings = welcome_settings(context, message.chat.id)
+    if not settings["on"]:
+        return
+    for user in message.new_chat_members:
+        if user.is_bot:
+            continue
+        try:
+            await message.chat.send_message(
+                fill(settings["text"], user.full_name, message.chat.title),
+                reply_markup=welcome_markup(settings))
+        except TelegramError as error:
+            logging.warning("Welcome failed in %s: %s", message.chat.id, error)
 
 
 async def send_job(context: ContextTypes.DEFAULT_TYPE):
@@ -136,7 +193,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if await is_admin(context, int(value), user_id):
             data.clear()
             data["target"] = int(value)
-            await show("⏱ Choose the delay:", delay_menu())
+            await show("Group settings:", group_menu())
         else:
             await show("You must be an admin of that group.", keyboard(BACK))
     elif action == "list":
@@ -151,6 +208,35 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show("Cancelled.", keyboard([Button("📋 My list", callback_data="list")], BACK))
     elif "target" not in data:
         await show("That menu has expired.", keyboard(BACK))
+    elif action == "sch":
+        await show("⏱ Choose the delay:", delay_menu())
+    elif action.startswith("w"):
+        if not await is_admin(context, data["target"], user_id):
+            await show("You are no longer an admin there.", keyboard(BACK))
+            return
+        settings = welcome_settings(context, data["target"])
+        data.pop("step", None)
+        if action == "wt":
+            data["step"] = "wtext"
+            await show("Send the welcome text. Use {name} and {group}.", keyboard(BACK))
+        elif action == "wb":
+            data["step"] = "wbutton"
+            await show("Send the button like this:\nRules - https://t.me/yourchannel",
+                       keyboard(BACK))
+        elif action == "wp":
+            await query.message.reply_text(
+                fill(settings["text"], query.from_user.full_name, groups.get(data["target"], "Group")),
+                reply_markup=welcome_markup(settings))
+        else:
+            if action == "wo":
+                settings["on"] = not settings["on"]
+            elif action == "wr":
+                settings["button"] = None
+            # Telegram rejects an edit that changes nothing
+            try:
+                await show("👋 Welcome settings:", welcome_menu(settings))
+            except TelegramError:
+                pass
     elif action == "d":
         data["delay"] = int(value)
         await show("Once or repeat?", mode_menu())
@@ -188,6 +274,25 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         data["delay"] = seconds
         data.pop("step")
         await update.message.reply_text("Once or repeat?", reply_markup=mode_menu())
+    elif step in ("wtext", "wbutton"):
+        if not await is_admin(context, data["target"], update.effective_user.id):
+            await update.message.reply_text("You are no longer an admin there.")
+            return
+        settings = welcome_settings(context, data["target"])
+        text = (update.message.text or "").strip()
+        if step == "wtext":
+            if not text:
+                await update.message.reply_text("Please send text.")
+                return
+            settings["text"] = text
+        else:
+            match = re.fullmatch(r"(.{1,40}?)\s+-\s+(https?://[^\s/]+\.[^\s]+)", text)
+            if not match:
+                await update.message.reply_text("Format: Rules - https://t.me/yourchannel")
+                return
+            settings["button"] = (match[1], match[2])
+        data.pop("step")
+        await update.message.reply_text("✅ Saved.", reply_markup=welcome_menu(settings))
     elif step == "message":
         data["message_id"] = update.message.message_id
         data.pop("step")
@@ -239,6 +344,10 @@ async def on_group_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = message.chat.id
     known = context.bot_data.setdefault("links", {})
 
+    history = context.bot_data.setdefault("history", {}).setdefault(chat_id, {})
+    for link in links:
+        history[link] = time.time()
+
     if any(known.get((chat_id, link)) == "bad" for link in links):
         try:
             await message.delete()
@@ -246,15 +355,21 @@ async def on_group_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
             print(f"Cannot delete in {chat_id}: {error}")
         return
 
+    waiting = context.bot_data.setdefault("pending_messages", {})
+    for link in links:
+        if known.get((chat_id, link)) == "pending":
+            waiting.setdefault((chat_id, link), []).append(message.message_id)
+
     new_links = [link for link in links if (chat_id, link) not in known]
     for link in new_links[:3]:
         known[(chat_id, link)] = "pending"
         try:
-            poll = await message.reply_poll(f"Link check: {link}"[:300], POLL_OPTIONS)
+            poll = await message.reply_poll(f"¿Qué opinan de este enlace? {link}"[:300], POLL_OPTIONS)
         except TelegramError as error:
             known.pop((chat_id, link), None)
             print(f"Cannot send poll in {chat_id}: {error}")
             continue
+        waiting[(chat_id, link)] = [message.message_id]
         context.job_queue.run_once(
             close_poll, POLL_SECONDS, data=(chat_id, poll.message_id, link))
 
@@ -262,6 +377,7 @@ async def on_group_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def close_poll(context: ContextTypes.DEFAULT_TYPE):
     chat_id, poll_message_id, link = context.job.data
     known = context.bot_data.setdefault("links", {})
+    message_ids = context.bot_data.get("pending_messages", {}).pop((chat_id, link), [])
     try:
         poll = await context.bot.stop_poll(chat_id, poll_message_id)
     except TelegramError:
@@ -270,9 +386,46 @@ async def close_poll(context: ContextTypes.DEFAULT_TYPE):
     real, trash, ban = [option.voter_count for option in poll.options]
     bad = max(trash, ban) > real
     known[(chat_id, link)] = "bad" if bad else "ok"
-    result = "🚫 Link blacklisted." if bad else "✅ Link allowed."
-    await context.bot.send_message(
-        chat_id, result, reply_to_message_id=poll_message_id)
+    for message_id in [poll_message_id] + (message_ids if bad else []):
+        try:
+            await context.bot.delete_message(chat_id, message_id)
+        except TelegramError as error:
+            logging.warning("Cannot delete in %s: %s", chat_id, error)
+    result = "🚫 Enlace bloqueado y eliminado." if bad else "✅ Enlace permitido."
+    sent = await context.bot.send_message(chat_id, result)
+    context.job_queue.run_once(delete_later, 5, data=(chat_id, sent.message_id))
+
+
+async def delete_later(context: ContextTypes.DEFAULT_TYPE):
+    chat_id, message_id = context.job.data
+    try:
+        await context.bot.delete_message(chat_id, message_id)
+    except TelegramError as error:
+        logging.warning("Cannot delete in %s: %s", chat_id, error)
+
+
+async def synclinks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admins: /synclinks lists the links posted in the last 24 hours."""
+    message = update.effective_message
+    if not await from_admin(context, message):
+        return
+    chat_id = message.chat.id
+    history = context.bot_data.setdefault("history", {}).setdefault(chat_id, {})
+    for link, posted in list(history.items()):
+        if time.time() - posted > 86400:
+            del history[link]
+    known = context.bot_data.get("links", {})
+    links = [link for link in history if known.get((chat_id, link)) != "bad"]
+    if not links:
+        await message.reply_text("No hay enlaces en las últimas 24 horas.")
+        return
+    text = "🔗 Enlaces de las últimas 24 horas:"
+    for link in links:
+        if len(text) + len(link) > 3900:
+            await message.chat.send_message(text, disable_web_page_preview=True)
+            text = ""
+        text += "\n" + link[:3900]
+    await message.chat.send_message(text, disable_web_page_preview=True)
 
 
 async def unblock(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -283,7 +436,7 @@ async def unblock(update: Update, context: ContextTypes.DEFAULT_TYPE):
     known = context.bot_data.setdefault("links", {})
     for link in links_in(message):
         known.pop((message.chat.id, link), None)
-    await message.reply_text("Done. That link can be posted again.")
+    await message.reply_text("Listo. Ese enlace se puede publicar de nuevo.")
 
 
 async def clear_pending(app):
@@ -291,6 +444,7 @@ async def clear_pending(app):
     known = app.bot_data.get("links", {})
     for key in [k for k, status in known.items() if status == "pending"]:
         del known[key]
+    app.bot_data.pop("pending_messages", None)
 
 
 def main():
@@ -302,9 +456,12 @@ def main():
     app.add_handler(CommandHandler("settings", group_settings, filters.ChatType.GROUPS))
     app.add_handler(CommandHandler("start", start, PRIVATE))
     app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_join))
     app.add_handler(MessageHandler(PRIVATE & ~filters.COMMAND, on_message))
     app.add_handler(CommandHandler("unblock", unblock, filters.ChatType.GROUPS))
+    app.add_handler(CommandHandler("synclinks", synclinks, filters.ChatType.GROUPS))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS, on_group_link), group=1)
+    logging.info("Bot is starting")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
