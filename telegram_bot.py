@@ -4,6 +4,7 @@ Telegram scheduled-message and group moderation bot.
 Install:  pip install "python-telegram-bot[job-queue]>=21,<23"
 Run:      set the BOT_TOKEN environment variable, then: python telegram_bot.py
 """
+import hashlib
 import logging
 import os
 import re
@@ -22,14 +23,14 @@ from telegram.ext import (
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)  # keeps the token out of logs
 
-BOT_TOKEN = "8978753547:AAHF5fvS8n-ykbQgalEmDcWDyrET0l8wndU"  # apna token yahan daalo
+BOT_TOKEN = "8978753547:AAGD7Lp_IPmXiZ2AHEbVZp6R_pGhnu0R7jw"  # apna token yahan daalo
 
 MIN_SECONDS, MAX_SECONDS = 60, 7 * 86400
 PRIVATE = filters.ChatType.PRIVATE
 
 SPAM_WINDOW = 60  # seconds
 SPAM_LIMIT = 2    # identical messages allowed per user inside the window
-RESULT_SECONDS = 60  # how long the poll result stays visible
+RESULT_SECONDS = 3   # how long the poll result stays visible
 # Arabic script (also used by Urdu, Persian and others)
 ARABIC = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFC]")
 recent_messages = {}  # (chat_id, user_id) -> [(time, fingerprint)]
@@ -113,7 +114,29 @@ def group_menu(context, chat_id):
         [Button("👋 Welcome", callback_data="w")],
         [Button(f"🔤 Delete Arabic: {state[mod['arabic']]}", callback_data="t:arabic")],
         [Button(f"🛡 Spam protection: {state[mod['spam']]}", callback_data="t:spam")],
+        [Button("⛔ Blocked links", callback_data="b")],
         BACK,
+    )
+
+
+def link_id(link):
+    """Short id, because a whole link may not fit in a button's callback data."""
+    return hashlib.sha1(link.encode()).hexdigest()[:16]
+
+
+def blocked_links(context, chat_id):
+    known = context.bot_data.setdefault("links", {})
+    return [link for (cid, link), status in known.items()
+            if cid == chat_id and status == "bad"]
+
+
+def blocked_menu(context, chat_id):
+    rows = [[Button(f"❌ {link[:50]}", callback_data=f"bx:{link_id(link)}")]
+            for link in blocked_links(context, chat_id)[-20:]]
+    return keyboard(
+        [Button("➕ Block a link", callback_data="ba")],
+        *rows,
+        [Button("⬅️ Group settings", callback_data=f"g:{chat_id}")],
     )
 
 
@@ -317,6 +340,28 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         mod = mod_settings(context, data["target"])
         mod[value] = not mod[value]
         await show("Group settings:", group_menu(context, data["target"]))
+    elif action in ("b", "ba", "bx"):
+        chat_id = data["target"]
+        if not await is_admin(context, chat_id, user_id):
+            await show("You are no longer an admin there.", keyboard(BACK))
+            return
+        data.pop("step", None)
+        if action == "ba":
+            data["step"] = "block"
+            await show("Send the link or links to block.",
+                       keyboard([Button("⬅️ Blocked links", callback_data="b")]))
+            return
+        if action == "bx":
+            for link in blocked_links(context, chat_id):
+                if link_id(link) == value:
+                    del context.bot_data["links"][(chat_id, link)]
+        text = ("⛔ Blocked links (tap one to unblock):"
+                if blocked_links(context, chat_id) else "No blocked links yet.")
+        # Telegram rejects an edit that changes nothing
+        try:
+            await show(text, blocked_menu(context, chat_id))
+        except TelegramError:
+            pass
     elif action.startswith("w"):
         if not await is_admin(context, data["target"], user_id):
             await show("You are no longer an admin there.", keyboard(BACK))
@@ -401,6 +446,22 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             settings["button"] = (match[1], match[2])
         data.pop("step")
         await update.message.reply_text("✅ Saved.", reply_markup=welcome_menu(settings))
+    elif step == "block":
+        chat_id = data["target"]
+        if not await is_admin(context, chat_id, update.effective_user.id):
+            await update.message.reply_text("You are no longer an admin there.")
+            return
+        links = links_in(update.message)
+        if not links:
+            await update.message.reply_text("I found no link. Send one like t.me/name")
+            return
+        known = context.bot_data.setdefault("links", {})
+        for link in links:
+            known.pop((chat_id, link), None)  # move it to the end of the list
+            known[(chat_id, link)] = "bad"
+        data.pop("step")
+        await update.message.reply_text(
+            f"✅ Blocked {len(links)} link(s).", reply_markup=blocked_menu(context, chat_id))
     elif step == "message":
         data["message_id"] = update.message.message_id
         data.pop("step")
@@ -474,31 +535,21 @@ async def on_group_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for link in new_links[:3]:
         known[(chat_id, link)] = "pending"
         try:
-            poll = await message.reply_poll(f"¿Qué opinan de este enlace? {link}"[:300], POLL_OPTIONS)
+            poll = await message.reply_poll(f"¿Qué opinan de este enlace? {link}"[:300], POLL_OPTIONS,
+                open_period=POLL_SECONDS)  # shows Telegram's countdown
         except TelegramError as error:
             known.pop((chat_id, link), None)
             logging.warning("Cannot send poll in %s: %s", chat_id, error)
             continue
         waiting[(chat_id, link)] = [message.message_id]
         context.job_queue.run_once(
-            close_poll, POLL_SECONDS, data=(chat_id, poll.message_id, link))
+            close_poll, POLL_SECONDS - 3, data=(chat_id, poll.message_id, link))
 
 
 def results_text(options, bad):
-    total = sum(option.voter_count for option in options)
-    lines = ["📊 La encuesta ha terminado. Resultados:", ""]
-    for option in options:
-        percent = round(100 * option.voter_count / total) if total else 0
-        word = "voto" if option.voter_count == 1 else "votos"
-        lines.append(f"{option.text}: {option.voter_count} {word} ({percent}%)")
-    lines += ["", f"Total de votos: {total}", ""]
-    if not total:
-        lines.append("✅ Nadie votó, así que el enlace queda permitido.")
-    elif bad:
-        lines.append("🚫 La mayoría votó en contra. Enlace bloqueado y eliminado.")
-    else:
-        lines.append("✅ Enlace permitido.")
-    return "\n".join(lines)
+    real, trash, ban = [option.voter_count for option in options]
+    verdict = "🚫 ENLACE ELIMINADO" if bad else "✅ ENLACE PERMITIDO"
+    return f"📊 Votos: ✅ {real} | 🗑 {trash} | 🚫 {ban}\n{verdict}"
 
 
 async def close_poll(context: ContextTypes.DEFAULT_TYPE):
@@ -511,7 +562,8 @@ async def close_poll(context: ContextTypes.DEFAULT_TYPE):
         known.pop((chat_id, link), None)
         return
     real, trash, ban = [option.voter_count for option in poll.options]
-    bad = trash + ban > real
+    # A link blocked by an admin during the poll stays blocked
+    bad = trash + ban > real or known.get((chat_id, link)) == "bad"
     known[(chat_id, link)] = "bad" if bad else "ok"
     for message_id in [poll_message_id] + (message_ids if bad else []):
         try:
