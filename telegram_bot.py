@@ -1,5 +1,5 @@
 """
-Telegram scheduled-message bot with inline buttons.
+Telegram scheduled-message and group moderation bot.
 
 Install:  pip install "python-telegram-bot[job-queue]>=21,<23"
 Run:      set the BOT_TOKEN environment variable, then: python telegram_bot.py
@@ -8,22 +8,31 @@ import logging
 import os
 import re
 import time
+import uuid
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup, Update
 from telegram.error import TelegramError
 from telegram.ext import (
-    Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler,
-    ContextTypes, MessageHandler, PicklePersistence, filters,
+    Application, ApplicationHandlerStop, CallbackQueryHandler, ChatMemberHandler,
+    CommandHandler, ContextTypes, MessageHandler, PicklePersistence, filters,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)  # keeps the token out of logs
 
-BOT_TOKEN = "8978753547:AAGD7Lp_IPmXiZ2AHEbVZp6R_pGhnu0R7jw"  # apna token yahan daalo
+BOT_TOKEN = "8978753547:AAHF5fvS8n-ykbQgalEmDcWDyrET0l8wndU"  # apna token yahan daalo
 
 MIN_SECONDS, MAX_SECONDS = 60, 7 * 86400
 PRIVATE = filters.ChatType.PRIVATE
+
+SPAM_WINDOW = 60  # seconds
+SPAM_LIMIT = 2    # identical messages allowed per user inside the window
+RESULT_SECONDS = 60  # how long the poll result stays visible
+# Arabic script (also used by Urdu, Persian and others)
+ARABIC = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFC]")
+recent_messages = {}  # (chat_id, user_id) -> [(time, fingerprint)]
 
 
 def keyboard(*rows):
@@ -66,7 +75,7 @@ async def group_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     context.bot_data.setdefault("groups", {})[chat.id] = chat.title
     url = f"https://t.me/{context.bot.username}?start=g{chat.id}"
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         "Set up messages for this group:",
         reply_markup=keyboard([Button("⚙️ Open in private", url=url)]),
     )
@@ -91,17 +100,36 @@ def mode_menu():
     )
 
 
+def mod_settings(context, chat_id):
+    return context.bot_data.setdefault("moderation", {}).setdefault(
+        chat_id, {"arabic": False, "spam": False})
+
+
+def group_menu(context, chat_id):
+    mod = mod_settings(context, chat_id)
+    state = {True: "🟢 ON", False: "🔴 OFF"}
+    return keyboard(
+        [Button("⏱ Schedule message", callback_data="sch")],
+        [Button("👋 Welcome", callback_data="w")],
+        [Button(f"🔤 Delete Arabic: {state[mod['arabic']]}", callback_data="t:arabic")],
+        [Button(f"🛡 Spam protection: {state[mod['spam']]}", callback_data="t:spam")],
+        BACK,
+    )
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
+    message = update.effective_message
     arg = context.args[0] if context.args else ""
     if re.fullmatch(r"g-\d+", arg):
         chat_id = int(arg[1:])
         if await is_admin(context, chat_id, update.effective_user.id):
             context.user_data["target"] = chat_id
-            await update.message.reply_text("Group settings:", reply_markup=group_menu())
+            await message.reply_text("Group settings:",
+                                     reply_markup=group_menu(context, chat_id))
             return
-        await update.message.reply_text("You must be an admin of that group.")
-    await update.message.reply_text(
+        await message.reply_text("You must be an admin of that group.")
+    await message.reply_text(
         "👋 What would you like to do?", reply_markup=home_menu(context.bot.username))
 
 
@@ -129,14 +157,6 @@ def welcome_menu(settings):
     )
 
 
-def group_menu():
-    return keyboard(
-        [Button("⏱ Schedule message", callback_data="sch")],
-        [Button("👋 Welcome", callback_data="w")],
-        BACK,
-    )
-
-
 def fill(text, name, group):
     return text.replace("{name}", name).replace("{group}", group)[:4096]
 
@@ -157,13 +177,86 @@ async def on_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logging.warning("Welcome failed in %s: %s", message.chat.id, error)
 
 
-async def send_job(context: ContextTypes.DEFAULT_TYPE):
-    target, source, message_id = context.job.data
+# ---------- moderation ----------
+
+def is_spam(message, user_id):
+    attachment = message.effective_attachment
+    if isinstance(attachment, (list, tuple)):
+        attachment = attachment[-1] if attachment else None
+    file_id = getattr(attachment, "file_unique_id", "")
+    text = " ".join((message.text or message.caption or "").lower().split())
+    if not text and not file_id:
+        return False
+    fingerprint = (text, file_id)
+    now = time.time()
+    key = (message.chat.id, user_id)
+    history = [(t, f) for t, f in recent_messages.get(key, []) if now - t < SPAM_WINDOW]
+    history.append((now, fingerprint))
+    recent_messages[key] = history[-30:]
+    return sum(f == fingerprint for _, f in history) > SPAM_LIMIT
+
+
+async def moderate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    if message.is_automatic_forward or not message.from_user:
+        return
+    mod = mod_settings(context, message.chat.id)
+    sender = message.sender_chat.id if message.sender_chat else message.from_user.id
+
+    bad = mod["arabic"] and any(
+        c.isalpha() and ARABIC.match(c) for c in message.text or message.caption or "")
+    # An edit is not a new message, so it does not count as spam
+    if mod["spam"] and update.message and is_spam(message, sender):
+        bad = True
+
+    if not bad or await from_admin(context, message):
+        return
     try:
-        await context.bot.copy_message(target, source, message_id)
+        await message.delete()
     except TelegramError as error:
+        logging.warning("Cannot delete in %s: %s", message.chat.id, error)
+        return
+    raise ApplicationHandlerStop  # no polls or other handling for deleted messages
+
+
+# ---------- scheduling ----------
+
+def add_job(context_or_app, sid, item):
+    """Create the in-memory job for a saved schedule (also used after a restart)."""
+    queue = context_or_app.job_queue
+    wait = item["due"] - time.time()
+    name = str(item["user"])
+    if item["mode"] == "once":
+        queue.run_once(send_job, max(wait, 1), data=sid, name=name)
+    else:
+        if wait <= 0:
+            wait = item["delay"] - (-wait % item["delay"])
+        queue.run_repeating(send_job, item["delay"], first=max(wait, 1), data=sid, name=name)
+
+
+async def send_job(context: ContextTypes.DEFAULT_TYPE):
+    sid = context.job.data
+    schedules = context.bot_data.setdefault("schedules", {})
+    item = schedules.get(sid)
+    if not item:
         context.job.schedule_removal()
-        await context.bot.send_message(source, f"Sending failed, job stopped: {error}")
+        return
+    error = None
+    if not await is_admin(context, item["target"], item["user"]):
+        error = "could not confirm you are still an admin there"
+    else:
+        try:
+            await context.bot.copy_message(item["target"], item["source"], item["message_id"])
+        except TelegramError as exc:
+            error = str(exc)
+    if error or item["mode"] == "once":
+        schedules.pop(sid, None)
+        context.job.schedule_removal()
+    if error:
+        try:
+            await context.bot.send_message(item["source"], f"Sending failed, job stopped: {error}")
+        except TelegramError as exc:
+            logging.warning("Cannot notify %s: %s", item["source"], exc)
 
 
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -173,7 +266,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = context.user_data
     user_id = query.from_user.id
     groups = context.bot_data.get("groups", {})
-    jobs = context.job_queue.get_jobs_by_name(str(user_id))
+    schedules = context.bot_data.setdefault("schedules", {})
 
     async def show(text, markup):
         await query.edit_message_text(text, reply_markup=markup)
@@ -193,23 +286,37 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if await is_admin(context, int(value), user_id):
             data.clear()
             data["target"] = int(value)
-            await show("Group settings:", group_menu())
+            await show("Group settings:", group_menu(context, int(value)))
         else:
             await show("You must be an admin of that group.", keyboard(BACK))
     elif action == "list":
-        rows = [[Button(f"❌ {groups.get(j.data[0], 'Group')} ({j.next_t:%d %b %H:%M} UTC)",
-                        callback_data=f"x:{j.job.id}")] for j in jobs]
+        rows = []
+        for job in context.job_queue.get_jobs_by_name(str(user_id)):
+            item = schedules.get(job.data)
+            if item and not job.removed:
+                rows.append([Button(
+                    f"❌ {groups.get(item['target'], 'Group')} ({job.next_t:%d %b %H:%M} UTC)",
+                    callback_data=f"x:{job.data}")])
         await show("Tap one to cancel it:" if rows else "Nothing scheduled.",
                    keyboard(*rows, BACK))
     elif action == "x":
-        for job in jobs:
-            if job.job.id == value:
-                job.schedule_removal()
+        if schedules.get(value, {}).get("user") == user_id:
+            del schedules[value]
+            for job in context.job_queue.get_jobs_by_name(str(user_id)):
+                if job.data == value:
+                    job.schedule_removal()
         await show("Cancelled.", keyboard([Button("📋 My list", callback_data="list")], BACK))
     elif "target" not in data:
         await show("That menu has expired.", keyboard(BACK))
     elif action == "sch":
         await show("⏱ Choose the delay:", delay_menu())
+    elif action == "t" and value in ("arabic", "spam"):
+        if not await is_admin(context, data["target"], user_id):
+            await show("You are no longer an admin there.", keyboard(BACK))
+            return
+        mod = mod_settings(context, data["target"])
+        mod[value] = not mod[value]
+        await show("Group settings:", group_menu(context, data["target"]))
     elif action.startswith("w"):
         if not await is_admin(context, data["target"], user_id):
             await show("You are no longer an admin there.", keyboard(BACK))
@@ -225,7 +332,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                        keyboard(BACK))
         elif action == "wp":
             await query.message.reply_text(
-                fill(settings["text"], query.from_user.full_name, groups.get(data["target"], "Group")),
+                fill(settings["text"], query.from_user.full_name,
+                     groups.get(data["target"], "Group")),
                 reply_markup=welcome_markup(settings))
         else:
             if action == "wo":
@@ -251,12 +359,12 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await is_admin(context, data["target"], user_id):
             await show("You are no longer an admin there.", keyboard(BACK))
             return
-        job_data = (data["target"], query.message.chat.id, data["message_id"])
-        if data["mode"] == "once":
-            context.job_queue.run_once(send_job, data["delay"], data=job_data, name=str(user_id))
-        else:
-            context.job_queue.run_repeating(send_job, data["delay"], data=job_data,
-                                            name=str(user_id))
+        sid = uuid.uuid4().hex[:12]
+        schedules[sid] = {
+            "user": user_id, "target": data["target"], "source": query.message.chat.id,
+            "message_id": data["message_id"], "mode": data["mode"],
+            "delay": data["delay"], "due": time.time() + data["delay"]}
+        add_job(context, sid, schedules[sid])
         data.clear()
         await show("✅ Scheduled. Don't delete your original message.",
                    home_menu(context.bot.username))
@@ -306,6 +414,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Send /start to open the menu.")
 
 
+# ---------- link polls ----------
+
 POLL_SECONDS = 120
 POLL_OPTIONS = ["EL GRUPO ES REAL ✅", "El grupo es una basura 🗑", "GRUPO BAN 🚫"]
 
@@ -352,7 +462,7 @@ async def on_group_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             await message.delete()
         except TelegramError as error:
-            print(f"Cannot delete in {chat_id}: {error}")
+            logging.warning("Cannot delete in %s: %s", chat_id, error)
         return
 
     waiting = context.bot_data.setdefault("pending_messages", {})
@@ -367,11 +477,28 @@ async def on_group_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
             poll = await message.reply_poll(f"¿Qué opinan de este enlace? {link}"[:300], POLL_OPTIONS)
         except TelegramError as error:
             known.pop((chat_id, link), None)
-            print(f"Cannot send poll in {chat_id}: {error}")
+            logging.warning("Cannot send poll in %s: %s", chat_id, error)
             continue
         waiting[(chat_id, link)] = [message.message_id]
         context.job_queue.run_once(
             close_poll, POLL_SECONDS, data=(chat_id, poll.message_id, link))
+
+
+def results_text(options, bad):
+    total = sum(option.voter_count for option in options)
+    lines = ["📊 La encuesta ha terminado. Resultados:", ""]
+    for option in options:
+        percent = round(100 * option.voter_count / total) if total else 0
+        word = "voto" if option.voter_count == 1 else "votos"
+        lines.append(f"{option.text}: {option.voter_count} {word} ({percent}%)")
+    lines += ["", f"Total de votos: {total}", ""]
+    if not total:
+        lines.append("✅ Nadie votó, así que el enlace queda permitido.")
+    elif bad:
+        lines.append("🚫 La mayoría votó en contra. Enlace bloqueado y eliminado.")
+    else:
+        lines.append("✅ Enlace permitido.")
+    return "\n".join(lines)
 
 
 async def close_poll(context: ContextTypes.DEFAULT_TYPE):
@@ -384,16 +511,15 @@ async def close_poll(context: ContextTypes.DEFAULT_TYPE):
         known.pop((chat_id, link), None)
         return
     real, trash, ban = [option.voter_count for option in poll.options]
-    bad = max(trash, ban) > real
+    bad = trash + ban > real
     known[(chat_id, link)] = "bad" if bad else "ok"
     for message_id in [poll_message_id] + (message_ids if bad else []):
         try:
             await context.bot.delete_message(chat_id, message_id)
         except TelegramError as error:
             logging.warning("Cannot delete in %s: %s", chat_id, error)
-    result = "🚫 Enlace bloqueado y eliminado." if bad else "✅ Enlace permitido."
-    sent = await context.bot.send_message(chat_id, result)
-    context.job_queue.run_once(delete_later, 5, data=(chat_id, sent.message_id))
+    sent = await context.bot.send_message(chat_id, results_text(poll.options, bad))
+    context.job_queue.run_once(delete_later, RESULT_SECONDS, data=(chat_id, sent.message_id))
 
 
 async def delete_later(context: ContextTypes.DEFAULT_TYPE):
@@ -439,25 +565,31 @@ async def unblock(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await message.reply_text("Listo. Ese enlace se puede publicar de nuevo.")
 
 
-async def clear_pending(app):
-    """Polls still open when the bot stopped get a fresh poll next time."""
+async def restore_state(app):
+    """Runs at startup: reset unfinished polls and recreate saved schedules."""
     known = app.bot_data.get("links", {})
     for key in [k for k, status in known.items() if status == "pending"]:
         del known[key]
     app.bot_data.pop("pending_messages", None)
+    for sid, item in app.bot_data.get("schedules", {}).items():
+        add_job(app, sid, item)
 
 
 def main():
     token = os.environ.get("BOT_TOKEN") or BOT_TOKEN
     app = Application.builder().token(token).persistence(
-        PicklePersistence("bot_data.pickle")).post_init(clear_pending).build()
+        PicklePersistence("bot_data.pickle")).post_init(restore_state).build()
 
+    # group -1 runs first, so deleted messages never reach the other handlers
+    app.add_handler(MessageHandler(
+        filters.ChatType.GROUPS & ~filters.StatusUpdate.ALL, moderate), group=-1)
     app.add_handler(ChatMemberHandler(track_group, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CommandHandler("settings", group_settings, filters.ChatType.GROUPS))
     app.add_handler(CommandHandler("start", start, PRIVATE))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_join))
-    app.add_handler(MessageHandler(PRIVATE & ~filters.COMMAND, on_message))
+    app.add_handler(MessageHandler(
+        PRIVATE & filters.UpdateType.MESSAGE & ~filters.COMMAND, on_message))
     app.add_handler(CommandHandler("unblock", unblock, filters.ChatType.GROUPS))
     app.add_handler(CommandHandler("synclinks", synclinks, filters.ChatType.GROUPS))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS, on_group_link), group=1)
