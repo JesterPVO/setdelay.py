@@ -23,7 +23,7 @@ from telegram.ext import (
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)  # keeps the token out of logs
 
-BOT_TOKEN = "8978753547:AAGD7Lp_IPmXiZ2AHEbVZp6R_pGhnu0R7jw"  # apna token yahan daalo
+BOT_TOKEN = "8978753547:AAEUNgwjW0SwbmRbQC77136oMAtBdhRKfTA"  # apna token yahan daalo
 
 MIN_SECONDS, MAX_SECONDS = 60, 7 * 86400
 PRIVATE = filters.ChatType.PRIVATE
